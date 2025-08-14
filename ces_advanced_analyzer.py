@@ -28,18 +28,8 @@ import sys
 from pathlib import Path
 from datetime import datetime, timedelta
 import json
-import requests
-import matplotlib.pyplot as plt
-import seaborn as sns
-from matplotlib import rcParams
 import warnings
-import pickle
-import glob
 warnings.filterwarnings('ignore')
-
-# Cấu hình matplotlib cho tiếng Việt
-plt.rcParams['font.sans-serif'] = ['Arial Unicode MS', 'DejaVu Sans']
-plt.rcParams['axes.unicode_minus'] = False
 
 class AIAnalyzer:
     """Class xử lý phân tích AI với Claude"""
@@ -49,21 +39,11 @@ class AIAnalyzer:
         self.api_available = self.check_api_availability()
         
     def check_api_availability(self):
-        """Kiểm tra khả năng kết nối Claude API"""
+        """Kiểm tra khả năng kết nối Claude API (nhanh, không gọi mạng)"""
         try:
-            # Test với một request đơn giản
-            response = requests.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "model": "claude-sonnet-4-20250514",
-                    "max_tokens": 10,
-                    "messages": [{"role": "user", "content": "Hi"}]
-                },
-                timeout=5
-            )
-            return response.status_code == 200
-        except:
+            import os
+            return bool(os.getenv("ANTHROPIC_API_KEY"))
+        except Exception:
             return False
     
     def analyze_trend(self):
@@ -340,7 +320,8 @@ Format chuyên nghiệp, ngôn ngữ C-level."""
             return self.generate_fallback_analysis(prompt)
         
         try:
-            response = requests.post(
+            import requests as _requests
+            response = _requests.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={"Content-Type": "application/json"},
                 json={
@@ -515,20 +496,27 @@ class CESAnalyzer:
         """Đọc và làm sạch dữ liệu"""
         print("📖 Đang đọc file Excel...")
         
-        # Xử lý cột ẩn với openpyxl
-        wb = load_workbook(self.file_path)
-        ws = wb.active
-        
-        for col in ws.column_dimensions:
-            if ws.column_dimensions[col].hidden:
-                ws.delete_cols(ws[col][0].column)
-        
-        temp_file = self.file_path.parent / 'temp_ces.xlsx'
-        wb.save(temp_file)
-        wb.close()
-        
-        # Đọc với pandas
-        self.df_raw = pd.read_excel(temp_file, header=3)
+        # Đọc Excel nhanh với pandas và lọc cột ẩn (nếu có) mà không ghi file tạm
+        self.df_raw = pd.read_excel(self.file_path, header=3)
+        try:
+            wb = load_workbook(self.file_path, data_only=True, read_only=True)
+            ws = wb.active
+            from openpyxl.utils import column_index_from_string
+            # Xác định các cột bị ẩn và loại bỏ theo chỉ số
+            hidden_letters = [letter for letter, dim in ws.column_dimensions.items() if getattr(dim, 'hidden', False)]
+            if hidden_letters:
+                hidden_indexes = sorted(set(column_index_from_string(letter) - 1 for letter in hidden_letters))
+                # Giới hạn chỉ số ẩn trong phạm vi DataFrame
+                max_idx = self.df_raw.shape[1] - 1
+                hidden_indexes = [i for i in hidden_indexes if 0 <= i <= max_idx]
+                if hidden_indexes:
+                    keep_indexes = [i for i in range(self.df_raw.shape[1]) if i not in hidden_indexes]
+                    if keep_indexes:
+                        self.df_raw = self.df_raw.iloc[:, keep_indexes]
+            wb.close()
+        except Exception:
+            # Nếu không đọc được metadata cột, bỏ qua bước lọc ẩn
+            pass
         
         # Làm sạch
         self.df_raw = self.df_raw.dropna(how='all')
@@ -551,10 +539,6 @@ class CESAnalyzer:
         
         # Chuyển đổi Điểm đánh giá sang số
         self.df_raw['Điểm đánh giá'] = pd.to_numeric(self.df_raw['Điểm đánh giá'], errors='coerce')
-        
-        # Xóa file tạm
-        if temp_file.exists():
-            temp_file.unlink()
         
         print(f"✅ Đã tải {len(self.df_raw)} dòng dữ liệu")
         return self
@@ -713,7 +697,17 @@ class CESAnalyzer:
                 period_type = 'ngày'
         
         # Tạo figure với 4 subplots
+        try:
+            import matplotlib.pyplot as plt
+        except Exception as _e:
+            print(f"⚠️ Không thể tải matplotlib: {_e}")
+            return self
         fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+        try:
+            plt.rcParams['font.sans-serif'] = ['Arial Unicode MS', 'DejaVu Sans']
+            plt.rcParams['axes.unicode_minus'] = False
+        except Exception:
+            pass
         fig.suptitle(f'BÁO CÁO PHÂN TÍCH CES THEO {period_type.upper()}', fontsize=16, fontweight='bold')
         
         # 1. Biểu đồ CES theo thời gian
@@ -948,6 +942,7 @@ Thời gian phân tích: {date_range}
             print(comparison_df.to_string())
             
             # Vẽ biểu đồ so sánh
+            import matplotlib.pyplot as plt
             fig, axes = plt.subplots(1, 2, figsize=(12, 5))
             
             # Biểu đồ 1: So sánh CES TB, Max, Min
@@ -997,6 +992,8 @@ Thời gian phân tích: {date_range}
             plt.show()
             
         return results
+    
+    def export_report(self, output_path=None):
         """Xuất báo cáo Excel đầy đủ"""
         if output_path is None:
             output_path = self.file_path.parent / f"{self.file_path.stem}_report_{datetime.now().strftime('%Y%m%d')}.xlsx"
@@ -1250,6 +1247,7 @@ def interactive_menu():
             
             save = input("\nLưu biểu đồ so sánh? (y/n): ").lower() == 'y'
             if save:
+                import matplotlib.pyplot as plt
                 plt.savefig(f"ces_comparison_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png", 
                            dpi=100, bbox_inches='tight')
                 print("✅ Đã lưu biểu đồ so sánh")
@@ -1483,7 +1481,7 @@ def interactive_menu():
 
 if __name__ == "__main__":
     # Cài đặt thư viện nếu chưa có
-    required_packages = ['pandas', 'openpyxl', 'matplotlib', 'seaborn', 'requests', 'numpy']
+    required_packages = ['pandas', 'openpyxl', 'matplotlib', 'requests', 'numpy']
     
     import subprocess
     import importlib
@@ -1499,14 +1497,19 @@ if __name__ == "__main__":
             print(f"  ❌ {package} - cần cài đặt")
             missing_packages.append(package)
     
-    if missing_packages:
+    # Tùy chọn cài đặt tự động nếu bật qua biến môi trường
+    import os as _os
+    if missing_packages and _os.getenv("CES_AUTO_INSTALL_DEPS") == "1":
         print(f"\n📦 Đang cài đặt các thư viện còn thiếu...")
         for package in missing_packages:
             try:
                 subprocess.check_call([sys.executable, "-m", "pip", "install", package])
                 print(f"  ✅ Đã cài đặt {package}")
-            except:
-                print(f"  ❌ Không thể cài đặt {package}")
+            except Exception as _e:
+                print(f"  ❌ Không thể cài đặt {package}: {_e}")
+    elif missing_packages:
+        print("⚠️ Thiếu thư viện:", ", ".join(missing_packages))
+        print("   Bật CES_AUTO_INSTALL_DEPS=1 để tự động cài đặt khi chạy.")
     else:
         print("✅ Tất cả thư viện đã sẵn sàng!")
     
